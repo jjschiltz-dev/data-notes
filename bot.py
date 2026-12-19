@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """
-Paper trader for Kalshi daily crypto contracts. NO REAL MONEY, NO LOGINS.
+Paper trader v2 for Kalshi daily crypto contracts. NO REAL MONEY, NO LOGINS.
 
-Each run (every ~15 min via GitHub Actions):
-  1. settles pretend trades whose markets have resolved
-  2. scans open BTC/ETH contracts, compares Kalshi's price to a volatility model,
-     and logs a pretend trade when the edge after fees is big enough
-  3. once a day sends a phone summary (ntfy) with a "gate" check:
-     is the lower 95% bound of estimated monthly profit >= $100?
+Changes from v1 (v1 bought far-out tails because its volatility was about
+2x what the market priced, and it stacked ~20 near-identical bets per expiry):
+  - no volatility inflation; volatility blends the 12-day and 2-day readings
+  - the model's probability is blended 50/50 with the market's before looking for an edge
+  - at most 3 trades per coin per expiry (they are one bet, not many)
+  - skips contracts priced below 10c or above 90c
+  - logs to trades_v2.csv so v1 data stays untouched
+  - daily summary shows what the model predicted vs what actually happened
 """
 import csv
 import json
@@ -21,22 +23,22 @@ import requests
 
 KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
 COINBASE = "https://api.exchange.coinbase.com"
-# Kalshi series -> Coinbase product. Edit if a series returns nothing.
 SERIES = {"KXBTCD": "BTC-USD", "KXBTC": "BTC-USD", "KXETHD": "ETH-USD", "KXETH": "ETH-USD"}
 
-CONTRACTS = 10            # pretend contracts per trade (about $5 per trade)
-MIN_EDGE = 0.05           # needed edge per contract after fees
-MAX_DISAGREE = 0.30       # skip if model and market differ by more (likely model error)
-PRICE_RANGE = (0.05, 0.95)  # ignore extreme prices
-VOL_MULT = 1.25           # inflate volatility to be cautious
+CONTRACTS = 10             # pretend contracts per trade (about $5)
+MIN_EDGE = 0.04            # needed edge per contract after fees, vs the blended probability
+BLEND = 0.5                # weight on the model; the rest goes to the market's own price
+MAX_DISAGREE = 0.30        # skip if raw model and market differ by more (likely model error)
+PRICE_RANGE = (0.10, 0.90)
 MIN_HOURS, MAX_HOURS = 0.5, 36
+MAX_PER_EXPIRY = 3
 MAX_NEW_PER_DAY = 30
 GATE_MONTHLY_LOWER = 100.0
 GATE_MIN_DAYS = 20
-SUMMARY_HOUR_UTC = 14     # about 8-9am US Central
-TRADES, STATE = "trades.csv", "state.json"
-FIELDS = ["ticker", "series", "side", "price", "contracts", "fee", "p_model",
-          "hours_left", "opened", "close_time", "result", "pnl"]
+SUMMARY_HOUR_UTC = 14      # about 8-9am US Central
+TRADES, STATE = "trades_v2.csv", "state.json"
+FIELDS = ["ticker", "series", "side", "price", "contracts", "fee", "p_win", "p_mkt_win",
+          "sig_hour", "hours_left", "opened", "close_time", "result", "pnl"]
 
 
 def now():
@@ -92,7 +94,7 @@ def p_above(k, s, sd):
 
 
 def model_prob(m, spot, sig_hour, hours):
-    sd = sig_hour * math.sqrt(hours) * VOL_MULT
+    sd = sig_hour * math.sqrt(hours)
     if sd <= 0:
         return None
     t = m.get("strike_type")
@@ -106,14 +108,18 @@ def model_prob(m, spot, sig_hour, hours):
     return None
 
 
+def stdev(x):
+    mean = sum(x) / len(x)
+    return math.sqrt(sum((v - mean) ** 2 for v in x) / (len(x) - 1))
+
+
 def market_inputs(product):
     spot = float(get(f"{COINBASE}/products/{product}/ticker")["price"])
     candles = sorted(get(f"{COINBASE}/products/{product}/candles", granularity=3600))
     closes = [c[4] for c in candles if c[4]]
     rets = [math.log(b / a) for a, b in zip(closes, closes[1:])]
-    mean = sum(rets) / len(rets)
-    var = sum((x - mean) ** 2 for x in rets) / (len(rets) - 1)
-    return spot, math.sqrt(var)
+    long_sd, short_sd = stdev(rets), stdev(rets[-48:])
+    return spot, math.sqrt(0.5 * long_sd ** 2 + 0.5 * short_sd ** 2)
 
 
 def fee_total(price, n):
@@ -191,7 +197,12 @@ def scan(rows, st):
     today = t0.date().isoformat()
     opened_today = sum(1 for r in rows if r["opened"][:10] == today)
     have = {r["ticker"] for r in rows}
-    cache, modelled, added = {}, 0, 0
+    per = {}
+    for r in rows:
+        k = (SERIES.get(r["series"]), r["close_time"])
+        per[k] = per.get(k, 0) + 1
+    cache, modelled, cands = {}, 0, []
+    lo, hi = PRICE_RANGE
     for series, product in SERIES.items():
         markets = kalshi_markets(series, t0)
         if not markets:
@@ -201,7 +212,7 @@ def scan(rows, st):
         spot, sig = cache[product]
         for m in markets:
             close = parse(m.get("close_time"))
-            if not close:
+            if not close or m["ticker"] in have:
                 continue
             hours = (close - t0).total_seconds() / 3600
             if not (MIN_HOURS <= hours <= MAX_HOURS):
@@ -212,28 +223,42 @@ def scan(rows, st):
             modelled += 1
             p = min(max(p, 0.01), 0.99)
             ya, na = num(m.get("yes_ask_dollars")), num(m.get("no_ask_dollars"))
+            if not ya or not na:
+                continue
+            pm = (ya + (1 - na)) / 2          # the market's own view of P(yes)
+            if abs(p - pm) > MAX_DISAGREE:
+                continue
+            pb = BLEND * p + (1 - BLEND) * pm  # blended view
             ys = num(m.get("yes_ask_size_fp")) or 0
             ns = num(m.get("yes_bid_size_fp")) or 0   # a NO buy matches a YES bid
-            if ya and na and abs(p - (ya + (1 - na)) / 2) > MAX_DISAGREE:
-                continue
             opts = []
-            lo, hi = PRICE_RANGE
-            if ya and lo <= ya <= hi and ys >= CONTRACTS:
-                opts.append(("yes", ya, p - ya - 0.07 * ya * (1 - ya)))
-            if na and lo <= na <= hi and ns >= CONTRACTS:
-                opts.append(("no", na, (1 - p) - na - 0.07 * na * (1 - na)))
-            if not opts or m["ticker"] in have or opened_today + added >= MAX_NEW_PER_DAY:
+            if lo <= ya <= hi and ys >= CONTRACTS:
+                opts.append(("yes", ya, pb - ya - 0.07 * ya * (1 - ya)))
+            if lo <= na <= hi and ns >= CONTRACTS:
+                opts.append(("no", na, (1 - pb) - na - 0.07 * na * (1 - na)))
+            if not opts:
                 continue
             side, price, edge = max(opts, key=lambda o: o[2])
             if edge < MIN_EDGE:
                 continue
-            rows.append(dict(ticker=m["ticker"], series=series, side=side, price=price,
-                             contracts=CONTRACTS, fee=fee_total(price, CONTRACTS),
-                             p_model=round(p, 3), hours_left=round(hours, 1),
-                             opened=t0.isoformat(), close_time=close.isoformat(),
-                             result="", pnl=""))
-            have.add(m["ticker"])
-            added += 1
+            row = dict(ticker=m["ticker"], series=series, side=side, price=price,
+                       contracts=CONTRACTS, fee=fee_total(price, CONTRACTS),
+                       p_win=round(p if side == "yes" else 1 - p, 3),
+                       p_mkt_win=round(pm if side == "yes" else 1 - pm, 3),
+                       sig_hour=round(sig, 5), hours_left=round(hours, 1),
+                       opened=t0.isoformat(), close_time=close.isoformat(),
+                       result="", pnl="")
+            cands.append((edge, (product, close.isoformat()), row))
+    cands.sort(key=lambda c: -c[0])
+    added = 0
+    for edge, key, row in cands:
+        if per.get(key, 0) >= MAX_PER_EXPIRY or opened_today + added >= MAX_NEW_PER_DAY:
+            continue
+        rows.append(row)
+        per[key] = per.get(key, 0) + 1
+        added += 1
+        print(f"  pretend buy {row['side'].upper()} {row['ticker']} @ {row['price']:.2f}"
+              f" (model {row['p_win']:.0%}, market {row['p_mkt_win']:.0%})")
     st["last_scan"] = dict(time=t0.isoformat(), modelled=modelled, added=added)
     return added
 
@@ -260,12 +285,15 @@ def stats(rows):
 
 def summary(rows, st):
     s = stats(rows)
+    done = [r for r in rows if r["result"] in ("win", "loss")]
     openpos = sum(1 for r in rows if not r["result"])
     ls = st.get("last_scan", {})
     lines = []
     if s["trades"]:
         lines.append(f"Settled: {s['trades']} trades, win rate {s['wins'] / s['trades']:.0%}, "
                      f"avg price paid {s['avg_price']:.2f}")
+        avg_p = sum(float(r["p_win"]) for r in done) / len(done)
+        lines.append(f"Model predicted {avg_p:.0%} wins on average; actual {s['wins'] / s['trades']:.0%}")
         lines.append(f"Paper P/L: ${s['total']:+.2f} over {s['days']} days")
     else:
         lines.append("No settled trades yet.")
